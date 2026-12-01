@@ -8,6 +8,7 @@ from app.config import settings
 from app.dependencies.rate_limit import rate_limit_dependency
 from app.models.escalation import EscalationEventType, EscalationRecord
 from app.models.notification import Notification, NotificationType
+from app.models.outbox import OutboxEvent, OutboxEventStatus
 from app.models.ticket import Ticket
 from app.models.user import User
 from app.models.user_preferences import UserPreferences
@@ -26,6 +27,7 @@ from app.services.escalation_service import (
     send_escalation_email,
 )
 from app.services.notification_service import create_notification
+from app.services.outbox_service import process_outbox_events
 from app.utils.rate_limiter import rate_limiter
 from app.utils.security import hash_password
 
@@ -563,8 +565,18 @@ class TestEscalationPreferenceIntegration:
         )
         assert record is not None
         assert record.email_sent is False
-        assert record.email_error is not None
-        assert "disabled" in record.email_error.lower()
+        # With P0-4, when the recipient's email preference is disabled, email is
+        # skipped entirely: no outbox event is created and nothing is sent.
+        outbox_events = (
+            db_session.query(OutboxEvent)
+            .filter(
+                OutboxEvent.aggregate_type == "escalation",
+                OutboxEvent.aggregate_id == str(ticket.id),
+                OutboxEvent.event_type == "escalation_email",
+            )
+            .all()
+        )
+        assert outbox_events == []
         assert provider.sent_emails == []
         # In-app notifications remain enabled by default.
         assert record.notification_created is True
@@ -595,9 +607,21 @@ class TestEscalationPreferenceIntegration:
             .count()
             == 0
         )
-        # Email remains enabled by default and is delivered.
-        assert record.email_sent is True
-        assert len(provider.sent_emails) == 1
+        # Email remains enabled by default and is staged in the outbox
+        # (deferred delivery), not sent inline.
+        outbox_events = (
+            db_session.query(OutboxEvent)
+            .filter(
+                OutboxEvent.aggregate_type == "escalation",
+                OutboxEvent.aggregate_id == str(ticket.id),
+                OutboxEvent.event_type == "escalation_email",
+            )
+            .all()
+        )
+        assert len(outbox_events) == 1
+        assert outbox_events[0].status == OutboxEventStatus.PENDING.value
+        # No email is actually delivered inline by process_escalation.
+        assert provider.sent_emails == []
 
     def test_escalation_continues_when_email_delivery_fails(self, db_session, admin_user):
         set_email_provider(_FailingProvider())
@@ -615,8 +639,28 @@ class TestEscalationPreferenceIntegration:
         )
         assert record is not None
         assert record.email_sent is False
-        assert record.email_error is not None
-        assert "smtp unavailable" in record.email_error
         assert record.history_recorded is True
         db_session.refresh(ticket)
         assert ticket.escalated_to is not None
+
+        # The email intent is staged in the outbox (delivery deferred), and the
+        # SMTP failure is recorded on the outbox event when the processor runs.
+        outbox_event = (
+            db_session.query(OutboxEvent)
+            .filter(
+                OutboxEvent.aggregate_type == "escalation",
+                OutboxEvent.aggregate_id == str(ticket.id),
+                OutboxEvent.event_type == "escalation_email",
+            )
+            .first()
+        )
+        assert outbox_event is not None
+        assert outbox_event.status == OutboxEventStatus.PENDING.value
+
+        # Run the processor to attempt delivery and record the failure.
+        processing = asyncio.run(process_outbox_events(db_session))
+        assert processing["failed"] >= 1
+
+        db_session.refresh(outbox_event)
+        assert outbox_event.last_error is not None
+        assert "smtp unavailable" in outbox_event.last_error

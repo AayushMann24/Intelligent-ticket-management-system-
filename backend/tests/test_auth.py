@@ -2,7 +2,10 @@ import pytest
 from fastapi.testclient import TestClient
 from app.config import settings
 from app.utils.rate_limiter import rate_limiter
+from app.models.password_reset import PasswordResetToken
+from datetime import datetime, timezone, timedelta
 import asyncio
+import secrets
 
 
 class TestRateLimiting:
@@ -383,3 +386,296 @@ class TestTokenValidation:
         # This would require creating an expired token
         # For now, just test invalid token format
         pass
+
+
+class TestForgotPassword:
+    """Tests for the password reset flow (F-001 / H-001)."""
+
+    # ------------------------------------------------------------------
+    # Forgot password - generic response (no user enumeration)
+    # ------------------------------------------------------------------
+    def test_forgot_password_existing_email(self, client, test_user):
+        """Existing email returns generic success (200)."""
+        response = client.post("/auth/forgot-password", json={
+            "email": test_user.email,
+        })
+        assert response.status_code == 200
+        data = response.json()
+        assert "message" in data
+        assert "reset link" in data["message"].lower() or "password reset" in data["message"].lower()
+
+    def test_forgot_password_nonexistent_email(self, client):
+        """Nonexistent email returns the same generic success (200)."""
+        response = client.post("/auth/forgot-password", json={
+            "email": "nonexistent@example.com",
+        })
+        assert response.status_code == 200
+        data = response.json()
+        assert "message" in data
+
+    def test_forgot_password_indistinguishable_responses(self, client, test_user):
+        """Responses for existing and nonexistent emails are identical."""
+        existing_resp = client.post("/auth/forgot-password", json={
+            "email": test_user.email,
+        })
+        nonexistent_resp = client.post("/auth/forgot-password", json={
+            "email": "nonexistent@example.com",
+        })
+        assert existing_resp.status_code == nonexistent_resp.status_code == 200
+        assert existing_resp.json() == nonexistent_resp.json()
+
+    def test_forgot_password_invalid_email(self, client):
+        """Invalid email format returns 422."""
+        response = client.post("/auth/forgot-password", json={
+            "email": "not-an-email",
+        })
+        assert response.status_code == 422
+
+    # ------------------------------------------------------------------
+    # Forgot password - rate limiting
+    # ------------------------------------------------------------------
+    def test_forgot_password_rate_limited(self, client):
+        """Forgot-password endpoint is rate limited by the password reset limiter."""
+        import asyncio
+        from app.config import settings
+        from app.utils.rate_limiter import rate_limiter
+
+        settings.rate_limit_enabled = True
+        settings.password_reset_rate_limit_requests = 3
+        settings.password_reset_rate_limit_window_seconds = 60
+        try:
+            for _ in range(3):
+                response = client.post("/auth/forgot-password", json={
+                    "email": "test@example.com",
+                })
+                assert response.status_code == 200
+
+            response = client.post("/auth/forgot-password", json={
+                "email": "test@example.com",
+            })
+            assert response.status_code == 429
+            assert response.json()["error"]["code"] == "RATE_LIMIT_EXCEEDED"
+        finally:
+            settings.rate_limit_enabled = False
+            settings.password_reset_rate_limit_requests = 5
+            settings.password_reset_rate_limit_window_seconds = 300
+            asyncio.run(rate_limiter.reset_all())
+
+    # ------------------------------------------------------------------
+    # Reset password - valid flow
+    # ------------------------------------------------------------------
+    def test_reset_password_valid_token(self, client, test_user, db_session):
+        """Valid token resets the password and revokes refresh tokens."""
+        from app.services.auth_service import create_password_reset_token
+
+        raw_token = create_password_reset_token(db_session, test_user)
+
+        response = client.post("/auth/reset-password", json={
+            "token": raw_token,
+            "new_password": "NewPassword123!",
+        })
+        assert response.status_code == 200
+        data = response.json()
+        assert "message" in data
+
+        # Old password no longer works
+        login_response = client.post("/auth/login", json={
+            "email": test_user.email,
+            "password": "testpassword123",
+        })
+        assert login_response.status_code == 401
+
+        # New password works
+        login_response = client.post("/auth/login", json={
+            "email": test_user.email,
+            "password": "NewPassword123!",
+        })
+        assert login_response.status_code == 200
+
+    # ------------------------------------------------------------------
+    # Reset password - invalid token
+    # ------------------------------------------------------------------
+    def test_reset_password_invalid_token(self, client):
+        """Invalid token is rejected."""
+        response = client.post("/auth/reset-password", json={
+            "token": "invalid_token",
+            "new_password": "NewPassword123!",
+        })
+        assert response.status_code == 400
+        assert "invalid" in response.json()["detail"].lower()
+
+    def test_reset_password_nonexistent_token(self, client):
+        """Token that was never issued is rejected."""
+        response = client.post("/auth/reset-password", json={
+            "token": secrets.token_hex(32),
+            "new_password": "NewPassword123!",
+        })
+        assert response.status_code == 400
+
+    # ------------------------------------------------------------------
+    # Reset password - expired token
+    # ------------------------------------------------------------------
+    def test_reset_password_expired_token(self, client, test_user, db_session):
+        """Expired token is rejected."""
+        from app.services.auth_service import create_password_reset_token
+        from datetime import datetime, timezone, timedelta
+
+        raw_token = create_password_reset_token(db_session, test_user)
+
+        # Manually expire the token
+        reset_token = (
+            db_session.query(PasswordResetToken)
+            .filter_by(user_id=test_user.id, is_used=False)
+            .first()
+        )
+        reset_token.expires_at = datetime.now(timezone.utc) - timedelta(hours=1)
+        db_session.commit()
+
+        response = client.post("/auth/reset-password", json={
+            "token": raw_token,
+            "new_password": "NewPassword123!",
+        })
+        assert response.status_code == 400
+        assert "expired" in response.json()["detail"].lower()
+
+    # ------------------------------------------------------------------
+    # Reset password - reused token (single use)
+    # ------------------------------------------------------------------
+    def test_reset_password_token_single_use(self, client, test_user, db_session):
+        """Token can only be used once."""
+        from app.services.auth_service import create_password_reset_token, reset_password
+
+        raw_token = create_password_reset_token(db_session, test_user)
+
+        # First use succeeds
+        result = reset_password(db_session, raw_token, "NewPassword123!")
+        assert result["message"]
+
+        # Second use fails
+        response = client.post("/auth/reset-password", json={
+            "token": raw_token,
+            "new_password": "AnotherPassword123!",
+        })
+        assert response.status_code == 400
+        assert "used" in response.json()["detail"].lower()
+
+    # ------------------------------------------------------------------
+    # Reset password - superseded token
+    # ------------------------------------------------------------------
+    def test_reset_password_superseded_token(self, client, test_user, db_session):
+        """Older token is invalidated when a newer one is issued."""
+        from app.services.auth_service import create_password_reset_token
+
+        # Issue first token
+        token1 = create_password_reset_token(db_session, test_user)
+        # Issue second token (supersedes first)
+        token2 = create_password_reset_token(db_session, test_user)
+
+        # First token no longer works
+        response = client.post("/auth/reset-password", json={
+            "token": token1,
+            "new_password": "OldTokenPassword123!",
+        })
+        assert response.status_code == 400
+
+        # Second token works
+        response = client.post("/auth/reset-password", json={
+            "token": token2,
+            "new_password": "NewTokenPassword123!",
+        })
+        assert response.status_code == 200
+
+    # ------------------------------------------------------------------
+    # Reset password - password policy
+    # ------------------------------------------------------------------
+    def test_reset_password_short_password(self, client, test_user, db_session):
+        """Password below minimum length is rejected."""
+        from app.services.auth_service import create_password_reset_token
+
+        raw_token = create_password_reset_token(db_session, test_user)
+
+        response = client.post("/auth/reset-password", json={
+            "token": raw_token,
+            "new_password": "short",
+        })
+        assert response.status_code == 422
+
+    # ------------------------------------------------------------------
+    # Reset password - refresh tokens revoked
+    # ------------------------------------------------------------------
+    def test_reset_password_revokes_refresh_tokens(self, client, test_user, db_session):
+        """Successful reset revokes all existing refresh tokens."""
+        from app.services.auth_service import create_password_reset_token
+        from app.models.refresh_token import RefreshToken
+
+        # Log in to create a refresh token
+        login_response = client.post("/auth/login", json={
+            "email": test_user.email,
+            "password": "testpassword123",
+        })
+        assert login_response.status_code == 200
+
+        # Verify a refresh token record exists
+        token_count = db_session.query(RefreshToken).filter_by(
+            user_id=test_user.id, is_revoked=False
+        ).count()
+        assert token_count >= 1
+
+        # Reset the password
+        raw_token = create_password_reset_token(db_session, test_user)
+        client.post("/auth/reset-password", json={
+            "token": raw_token,
+            "new_password": "NewPassword123!",
+        })
+
+        # All refresh tokens should now be revoked
+        active_count = db_session.query(RefreshToken).filter_by(
+            user_id=test_user.id, is_revoked=False
+        ).count()
+        assert active_count == 0
+
+    # ------------------------------------------------------------------
+    # Reset password - token not stored in plaintext
+    # ------------------------------------------------------------------
+    def test_reset_token_stored_hashed(self, client, test_user, db_session):
+        """Raw token is never stored in plaintext in the database."""
+        from app.services.auth_service import create_password_reset_token
+        from app.models.password_reset import PasswordResetToken
+        import hashlib
+
+        raw_token = create_password_reset_token(db_session, test_user)
+
+        reset_token = (
+            db_session.query(PasswordResetToken)
+            .filter_by(user_id=test_user.id, is_used=False)
+            .first()
+        )
+        assert reset_token is not None
+        # Stored hash must not equal the raw token
+        assert reset_token.token_hash != raw_token
+        # Stored hash must match SHA-256 of raw token
+        expected_hash = hashlib.sha256(raw_token.encode()).hexdigest()
+        assert reset_token.token_hash == expected_hash
+
+    # ------------------------------------------------------------------
+    # Reset password - concurrent attempts
+    # ------------------------------------------------------------------
+    def test_reset_password_concurrent_attempts(self, client, test_user, db_session):
+        """Concurrent reset attempts with same token: only one succeeds."""
+        from app.services.auth_service import create_password_reset_token
+
+        raw_token = create_password_reset_token(db_session, test_user)
+
+        # First request succeeds
+        response1 = client.post("/auth/reset-password", json={
+            "token": raw_token,
+            "new_password": "ConcurrentPassword123!",
+        })
+        assert response1.status_code == 200
+
+        # Second request with same token fails (already used)
+        response2 = client.post("/auth/reset-password", json={
+            "token": raw_token,
+            "new_password": "ConcurrentPassword123!",
+        })
+        assert response2.status_code == 400

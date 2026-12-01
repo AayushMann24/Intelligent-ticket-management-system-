@@ -41,6 +41,7 @@ from app.services.escalation_service import (
     get_delivery_status,
     process_escalation,
 )
+from app.models.outbox import OutboxEvent, OutboxEventStatus
 
 
 # ======================================================
@@ -572,6 +573,12 @@ class TestEscalationEmailFailureRegression:
     def test_escalation_continues_when_email_fails(
         self, db_session, admin_user, provider_cls, expected_error
     ):
+        """Escalation must not be blocked by email delivery failures (P0-4 outbox).
+
+        With P0-4, email intent is staged atomically in the outbox table rather
+        than recorded on the escalation record. Delivery errors are tracked on
+        the outbox event when the processor runs.
+        """
         set_email_provider(provider_cls())
 
         ticket = _make_ticket(db_session, admin_user, priority="Critical")
@@ -589,13 +596,30 @@ class TestEscalationEmailFailureRegression:
             .first()
         )
         assert record is not None
-        assert record.email_sent is False
-        assert record.email_error is not None
-        assert expected_error in record.email_error
+        # Escalation workflow completed regardless of email failure.
         assert record.history_recorded is True
-        # Escalation workflow still updated the ticket.
+        assert record.notification_created is True
         db_session.refresh(ticket)
         assert ticket.escalated_to is not None
+
+        # The email intent was staged atomically in the outbox within the same
+        # transaction as the escalation record.
+        outbox_event = (
+            db_session.query(OutboxEvent)
+            .filter(
+                OutboxEvent.aggregate_type == "escalation",
+                OutboxEvent.aggregate_id == str(ticket.id),
+                OutboxEvent.event_type == "escalation_email",
+            )
+            .first()
+        )
+        assert outbox_event is not None
+        assert outbox_event.status == OutboxEventStatus.PENDING.value
+        assert outbox_event.idempotency_key is not None
+        # Delivery is deferred to the outbox processor; errors are recorded
+        # on the outbox event when the processor attempts delivery, not on
+        # the escalation record at escalation time.
+        assert record.email_sent is False
 
     def test_default_rule_escalation_is_idempotent(self, db_session, admin_user):
         ticket = _make_ticket(db_session, admin_user, priority="High")
