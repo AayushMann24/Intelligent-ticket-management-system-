@@ -7,8 +7,15 @@ APScheduler is used instead of Celery/Redis because:
 - Simple interval-based scheduling needs
 - Can run in-process with FastAPI lifespan
 - Lightweight and no external dependencies beyond the scheduler itself
+
+Distributed locking (Phase 3 / F-003):
+A PostgreSQL advisory lock (see ``sla_distributed_lock``) ensures that only
+one backend instance executes the SLA breach-check job at a time. The lock is
+session-level and held for the complete job execution. If another replica
+already holds the lock, the job logs and skips.
 """
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from typing import Optional
@@ -19,43 +26,108 @@ from apscheduler.triggers.interval import IntervalTrigger
 from app.config import settings
 from app.database.connection import SessionLocal
 from app.services.sla_breach_service import check_all_sla_breaches
+from app.services.outbox_service import process_outbox_events
+from app.services.sla_distributed_lock import (
+    acquire_sla_lock,
+    release_sla_lock,
+    sla_scheduler_lock,
+)
 
 logger = logging.getLogger(__name__)
 
 # Global scheduler instance
 _scheduler: Optional[AsyncIOScheduler] = None
 
+# Stable job id - deterministic across restarts and replicas.
+SLA_BREACH_CHECK_JOB_ID = "sla_breach_check"
+
 
 async def sla_breach_check_job() -> None:
     """
     Scheduled job to check for SLA breaches.
     Runs in its own database session.
+
+    A PostgreSQL advisory lock is acquired before processing and released
+    afterward (in a ``finally`` block) so that the job cannot run
+    concurrently on multiple backend instances.
     """
     logger.info("Starting scheduled SLA breach check")
 
+    # Acquire the distributed advisory lock (non-blocking). Runs in a worker
+    # thread because it uses a synchronous SQLAlchemy connection.
+    lock_acquired = await acquire_sla_lock()
+    if not lock_acquired:
+        logger.info(
+            "SLA scheduler advisory lock held by another instance; "
+            "skipping this breach-check run"
+        )
+        return
+
     db = SessionLocal()
     try:
-        results = check_all_sla_breaches(db)
+        try:
+            results = await check_all_sla_breaches(db)
 
-        logger.info(
-            "SLA breach check completed",
-            extra={
-                "response_candidates": results["response_candidates"],
-                "response_breaches_processed": results["response_breaches_processed"],
-                "resolution_candidates": results["resolution_candidates"],
-                "resolution_breaches_processed": results["resolution_breaches_processed"],
-                "errors_count": len(results["errors"]),
-            },
-        )
+            logger.info(
+                "SLA breach check completed",
+                extra={
+                    "response_candidates": results["response_candidates"],
+                    "response_breaches_processed": results[
+                        "response_breaches_processed"
+                    ],
+                    "resolution_candidates": results["resolution_candidates"],
+                    "resolution_breaches_processed": results[
+                        "resolution_breaches_processed"
+                    ],
+                    "errors_count": len(results["errors"]),
+                },
+            )
 
-        if results["errors"]:
-            for error in results["errors"]:
-                logger.error("SLA breach check error", extra={"error": error})
+            if results["errors"]:
+                for error in results["errors"]:
+                    logger.error(
+                        "SLA breach check error", extra={"error": error}
+                    )
 
-    except Exception as e:
-        logger.exception("SLA breach check job failed", extra={"error": str(e)})
+            # Process outbox events (email delivery retry) within the same
+            # advisory lock. This ensures only one replica processes the
+            # outbox at a time.
+            try:
+                outbox_results = await process_outbox_events(db)
+                logger.info(
+                    "Outbox processing completed",
+                    extra={
+                        "claimed": outbox_results["claimed"],
+                        "delivered": outbox_results["delivered"],
+                        "failed": outbox_results["failed"],
+                        "dead_letter": outbox_results["dead_letter"],
+                        "recovered_claims": outbox_results[
+                            "recovered_claims"
+                        ],
+                    },
+                )
+                if outbox_results["errors"]:
+                    for error in outbox_results["errors"]:
+                        logger.error(
+                            "Outbox processing error",
+                            extra={"error": error},
+                        )
+            except Exception as e:
+                # Log but do not crash the scheduler; the lock is still
+                # released.
+                logger.exception(
+                    "Outbox processing job failed", extra={"error": str(e)}
+                )
+        except Exception as e:
+            # Log but do not crash the scheduler; the lock is still released.
+            logger.exception(
+                "SLA breach check job failed", extra={"error": str(e)}
+            )
     finally:
         db.close()
+        # Always release the lock, even if the job failed, so another replica
+        # can take over. Runs in a worker thread (sync connection).
+        await release_sla_lock()
 
 
 def get_scheduler() -> AsyncIOScheduler:
@@ -79,16 +151,18 @@ def start_sla_scheduler() -> None:
         logger.warning("SLA scheduler already running")
         return
 
-    # Add the periodic job
+    # Add the periodic job with a stable id.
+    # max_instances=1 prevents overlapping executions within a single process.
+    # coalesce=True collapses missed intervals into a single run.
     interval = settings.sla_check_interval_seconds
     scheduler.add_job(
         sla_breach_check_job,
         trigger=IntervalTrigger(seconds=interval),
-        id="sla_breach_check",
+        id=SLA_BREACH_CHECK_JOB_ID,
         name="SLA Breach Detection",
         replace_existing=True,
-        max_instances=1,  # Prevent overlapping executions
-        coalesce=True,    # If multiple intervals pass, run once
+        max_instances=1,
+        coalesce=True,
         misfire_grace_time=30,  # Allow up to 30s grace for misfires
     )
 
@@ -100,7 +174,12 @@ def start_sla_scheduler() -> None:
 
 
 def stop_sla_scheduler() -> None:
-    """Stop the SLA breach monitoring scheduler."""
+    """Stop the SLA breach monitoring scheduler.
+
+    Shuts down with ``wait=True`` so that any in-flight breach-check job
+    (and its advisory lock) completes before the scheduler stops, avoiding
+    a premature lock release while a worker is still running.
+    """
     global _scheduler
     if _scheduler and _scheduler.running:
         _scheduler.shutdown(wait=True)
@@ -147,7 +226,9 @@ def get_scheduler_status() -> dict:
         jobs.append({
             "id": job.id,
             "name": job.name,
-            "next_run_time": job.next_run_time.isoformat() if job.next_run_time else None,
+            "next_run_time": job.next_run_time.isoformat()
+            if job.next_run_time
+            else None,
             "trigger": str(job.trigger),
         })
 

@@ -73,7 +73,7 @@ def find_candidate_tickets_for_resolution_breach(db: Session) -> list[Ticket]:
     ).all()
 
 
-def process_response_breach(db: Session, ticket: Ticket) -> bool:
+async def process_response_breach(db: Session, ticket: Ticket) -> bool:
     """
     Process a response SLA breach for a single ticket.
     Returns True if breach was processed, False if already breached/no action needed.
@@ -136,16 +136,13 @@ def process_response_breach(db: Session, ticket: Ticket) -> bool:
 
     db.commit()
 
-    # Trigger automatic escalation
+    # Trigger automatic escalation.
+    # ``process_escalation`` is async and is awaited directly here. This
+    # eliminates the previous per-ticket ``asyncio.new_event_loop()`` workaround
+    # (F-008). No new event loop is created; we run within the scheduler's
+    # existing asyncio context.
     try:
-        import asyncio
-        # Run async escalation in sync context
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        try:
-            loop.run_until_complete(process_escalation(db, ticket, EscalationEventType.RESPONSE_BREACH))
-        finally:
-            loop.close()
+        await process_escalation(db, ticket, EscalationEventType.RESPONSE_BREACH)
     except Exception as e:
         # Log but don't fail the breach processing
         logger.error(f"Escalation failed for ticket {ticket.id}: {e}")
@@ -153,7 +150,7 @@ def process_response_breach(db: Session, ticket: Ticket) -> bool:
     return True
 
 
-def process_resolution_breach(db: Session, ticket: Ticket) -> bool:
+async def process_resolution_breach(db: Session, ticket: Ticket) -> bool:
     """
     Process a resolution SLA breach for a single ticket.
     Returns True if breach was processed, False if already breached/no action needed.
@@ -218,15 +215,11 @@ def process_resolution_breach(db: Session, ticket: Ticket) -> bool:
 
     db.commit()
 
-    # Trigger automatic escalation
+    # Trigger automatic escalation.
+    # ``process_escalation`` is async and is awaited here. No new event loop
+    # is created (F-008 fix).
     try:
-        import asyncio
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        try:
-            loop.run_until_complete(process_escalation(db, ticket, EscalationEventType.RESOLUTION_BREACH))
-        finally:
-            loop.close()
+        await process_escalation(db, ticket, EscalationEventType.RESOLUTION_BREACH)
     except Exception as e:
         # Log but don't fail the breach processing
         logger.error(f"Escalation failed for ticket {ticket.id}: {e}")
@@ -234,7 +227,7 @@ def process_resolution_breach(db: Session, ticket: Ticket) -> bool:
     return True
 
 
-def check_all_sla_breaches(db: Session) -> dict:
+async def check_all_sla_breaches(db: Session) -> dict:
     """
     Main entry point for SLA breach checking.
     Returns summary of actions taken.
@@ -254,7 +247,7 @@ def check_all_sla_breaches(db: Session) -> dict:
 
         for ticket in response_candidates:
             try:
-                if process_response_breach(db, ticket):
+                if await process_response_breach(db, ticket):
                     results["response_breaches_processed"] += 1
             except Exception as e:
                 error_msg = f"Failed to process response breach for ticket {ticket.id}: {e}"
@@ -270,7 +263,7 @@ def check_all_sla_breaches(db: Session) -> dict:
 
         for ticket in resolution_candidates:
             try:
-                if process_resolution_breach(db, ticket):
+                if await process_resolution_breach(db, ticket):
                     results["resolution_breaches_processed"] += 1
             except Exception as e:
                 error_msg = f"Failed to process resolution breach for ticket {ticket.id}: {e}"
