@@ -2,6 +2,9 @@ import api from "./api";
 import type {
   LoginData,
   LoginResponse,
+  ForgotPasswordData,
+  ForgotPasswordResponse,
+  ResetPasswordResponse,
 } from "../types/auth";
 
 // Re-export types for consumers
@@ -69,4 +72,37 @@ export async function refreshAccessToken(
 
 export async function logoutUser(): Promise<void> {
   await api.post("/auth/logout");
+}
+
+// ======================================
+// Forgot Password
+// ======================================
+
+export async function forgotPassword(
+  data: ForgotPasswordData
+): Promise<ForgotPasswordResponse> {
+  const response = await api.post<ForgotPasswordResponse>(
+    "/auth/forgot-password",
+    data
+  );
+  return response.data;
+}
+
+// ======================================
+// Reset Password
+// ======================================
+
+export interface ResetPasswordData {
+  token: string;
+  new_password: string;
+}
+
+export async function resetPassword(
+  data: ResetPasswordData
+): Promise<ResetPasswordResponse> {
+  const response = await api.post<ResetPasswordResponse>(
+    "/auth/reset-password",
+    data
+  );
+  return response.data;
 }

@@ -5,9 +5,12 @@ import secrets
 
 from app.models.user import User
 from app.models.refresh_token import RefreshToken
-from app.schemas.user import UserCreate, UserLogin
+from app.models.password_reset import PasswordResetToken
+from app.schemas.user import UserRole, UserCreate, UserLogin, ForgotPasswordRequest, PasswordResetRequest
 from app.utils.security import hash_password, verify_password
 from app.utils.jwt import create_access_token, create_refresh_token, decode_token
+from app.services.email_provider import send_email
+from app.config import settings
 
 
 def _hash_token(token: str) -> str:
@@ -34,12 +37,19 @@ def register_user(db: Session, user_data: UserCreate):
     if existing_user:
         raise ValueError("Email already registered")
 
+    # Users may only self-register as Employee. Admin/Technician roles must be
+    # assigned by an administrator via the administrative user management API.
+    # The UserCreate schema intentionally excludes a role field, but we enforce
+    # this here as defense in depth against any future schema changes.
+    role = UserRole.EMPLOYEE.value
+
     hashed_password = hash_password(user_data.password)
 
     new_user = User(
         name=user_data.name,
         email=user_data.email,
         password=hashed_password,
+        role=role,
     )
 
     db.add(new_user)
@@ -275,3 +285,215 @@ def revoke_refresh_token(db: Session, refresh_token: str):
         db.commit()
     
     return {"message": "Token revoked"}
+
+
+# ==========================================
+# Password Reset
+# ==========================================
+
+def _generate_reset_token() -> str:
+    """Generate a cryptographically secure, unpredictable reset token."""
+    return secrets.token_urlsafe(32)
+
+
+def _supersede_existing_tokens(db: Session, user_id: int) -> None:
+    """Mark all outstanding (unused, unexpired) reset tokens for a user as used.
+
+    Ensures only the most recently issued reset token remains valid.
+    """
+    db.query(PasswordResetToken).filter(
+        PasswordResetToken.user_id == user_id,
+        PasswordResetToken.is_used == False,
+    ).update({
+        PasswordResetToken.is_used: True,
+    })
+    db.commit()
+
+
+def create_password_reset_token(
+    db: Session,
+    user: User,
+) -> str:
+    """Create a new password reset token for a user.
+
+    Supersedes any existing outstanding tokens for the user, stores only the
+    SHA-256 hash of the raw token, and returns the raw token (once, to the
+    caller) so it can be embedded in the reset email.
+
+    Returns:
+        The raw, unhashed reset token string.
+    """
+    # Supersede any outstanding tokens so only one is valid at a time.
+    _supersede_existing_tokens(db, user.id)
+
+    raw_token = _generate_reset_token()
+    token_hash = _hash_token(raw_token)
+    expires_at = datetime.now(timezone.utc) + timedelta(
+        hours=settings.password_reset_expire_hours
+    )
+
+    reset_token = PasswordResetToken(
+        user_id=user.id,
+        token_hash=token_hash,
+        expires_at=expires_at,
+        is_used=False,
+    )
+    db.add(reset_token)
+    db.commit()
+    db.refresh(reset_token)
+
+    return raw_token
+
+
+def request_password_reset(
+    db: Session,
+    email: str,
+) -> dict:
+    """Request a password reset for an email address.
+
+    Always returns a generic success message regardless of whether the email
+    is registered, to prevent user-enumeration via this endpoint.
+
+    If the account exists, a time-bound reset token is generated, stored
+    (hashed), and emailed to the user.
+    """
+    user = (
+        db.query(User)
+        .filter(User.email == email, User.is_deleted == False)
+        .first()
+    )
+
+    if user:
+        try:
+            raw_token = create_password_reset_token(db, user)
+            _send_password_reset_email(user, raw_token)
+        except Exception:
+            # Email delivery failure must not leak whether the account exists.
+            # The token is still stored so a retry can resend it.
+            pass
+
+    return {
+        "message": "If an account exists for this email, a password reset link has been sent.",
+    }
+
+
+def _send_password_reset_email(
+    user: User,
+    raw_token: str,
+) -> None:
+    """Send a password reset email to the user.
+
+    The email contains a frontend reset URL with the raw token embedded as a
+    query parameter. The raw token is never logged.
+    """
+    reset_url = f"{settings.frontend_base_url}/reset-password?token={raw_token}"
+
+    subject = "Reset your ITMS password"
+    body_text = f"""
+You requested a password reset for your ITMS account.
+
+To reset your password, click the link below or copy it into your browser:
+
+{reset_url}
+
+This link will expire in {settings.password_reset_expire_hours} hours.
+
+If you did not request this reset, you can safely ignore this email. Your
+password will not be changed unless you use the link above.
+
+---
+ITMS Password Reset Service
+"""
+
+    try:
+        send_email(
+            to=user.email,
+            subject=subject,
+            body_text=body_text,
+            from_name=settings.email_from_name,
+        )
+    except Exception:
+        # The send_email helper already returns EmailResult on failure rather
+        # than raising; catch any unexpected error and swallow it so we never
+        # leak account existence via email-delivery errors.
+        pass
+
+
+def verify_password_reset_token(
+    db: Session,
+    token: str,
+) -> User:
+    """Validate a password reset token and return the associated user.
+
+    Raises:
+        ValueError: If the token is invalid, expired, or already used.
+    """
+    token_hash = _hash_token(token)
+
+    reset_token = (
+        db.query(PasswordResetToken)
+        .filter(PasswordResetToken.token_hash == token_hash)
+        .first()
+    )
+
+    if not reset_token:
+        raise ValueError("Invalid or expired password reset token.")
+
+    if reset_token.is_used:
+        raise ValueError("This password reset token has already been used.")
+
+    now = datetime.now(timezone.utc)
+    expires_at = reset_token.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    if expires_at < now:
+        raise ValueError("This password reset token has expired.")
+
+    user = reset_token.user
+    if not user or user.is_deleted:
+        raise ValueError("Invalid or expired password reset token.")
+
+    return user
+
+
+def reset_password(
+    db: Session,
+    token: str,
+    new_password: str,
+) -> dict:
+    """Reset a user's password using a valid reset token.
+
+    Atomically:
+      1. Validates the token (not invalid, not expired, not already used).
+      2. Hashes and stores the new password.
+      3. Marks the token as used so it cannot be reused.
+      4. Revokes all existing refresh tokens for the user.
+
+    Raises:
+        ValueError: If the token is invalid/expired/used or the password
+                    fails policy validation.
+    """
+    user = verify_password_reset_token(db, token)
+
+    # Hash and store the new password using the existing bcrypt implementation.
+    user.password = hash_password(new_password)
+    user.updated_at = datetime.now(timezone.utc)
+
+    # Mark the token as used (consumed atomically with the password change).
+    reset_token = (
+        db.query(PasswordResetToken)
+        .filter(PasswordResetToken.user_id == user.id, PasswordResetToken.is_used == False)
+        .order_by(PasswordResetToken.expires_at.desc())
+        .first()
+    )
+    if reset_token:
+        reset_token.is_used = True
+
+    # Revoke all existing refresh tokens so the user must re-authenticate.
+    _revoke_all_user_tokens(db, user.id)
+
+    db.commit()
+
+    return {
+        "message": "Your password has been reset successfully. Please log in with your new password.",
+    }

@@ -51,3 +51,25 @@ class UserRoleUpdate(BaseModel):
 class PasswordChangeRequest(BaseModel):
     current_password: str
     new_password: str = Field(..., min_length=8)
+
+
+class ForgotPasswordRequest(BaseModel):
+    """Request to initiate a password reset for an email address."""
+
+    email: EmailStr
+
+
+class PasswordResetRequest(BaseModel):
+    """Request to reset a password using a time-bound reset token."""
+
+    token: str
+    new_password: str = Field(..., min_length=8)
+
+
+class PasswordResetResponse(BaseModel):
+    """Generic response that does not disclose whether an account exists."""
+
+    message: str
+
+    class Config:
+        from_attributes = True
