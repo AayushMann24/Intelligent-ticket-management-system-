@@ -1,0 +1,110 @@
+# ITMS Staging Deployment - Docker Compose
+#
+# Isolated staging environment for deployment rehearsal and disaster-recovery testing.
+#
+# This compose file uses unique project name, container names, network, and volume names
+# to avoid conflicts with any existing development or production deployments.
+#
+# Usage:
+#   docker compose -f docker-compose.staging.yml --project-name itms_staging up -d
+#
+# Environment variables are supplied via .env.staging.docker (untracked template).
+# Never copy real production secrets into this file.
+#
+
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    container_name: itms_staging_db
+    restart: unless-stopped
+    volumes:
+      - itms_staging_postgres_data:/var/lib/postgresql/data
+    environment:
+      POSTGRES_DB: ${STAGING_POSTGRES_DB:-itms_staging}
+      POSTGRES_USER: ${STAGING_POSTGRES_USER:-itms_staging_user}
+      POSTGRES_PASSWORD: ${STAGING_POSTGRES_PASSWORD:-staging_password_change_me}
+    networks:
+      - itms_staging_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    ports:
+      - "${STAGING_DB_PORT:-5436}:5432"
+
+  backend:
+    build: ./backend
+    container_name: itms_staging_backend
+    restart: unless-stopped
+    ports:
+      - "${STAGING_BACKEND_PORT:-8006}:8000"
+    environment:
+      DATABASE_URL: postgresql://${STAGING_POSTGRES_USER:-itms_staging_user}:${STAGING_POSTGRES_PASSWORD:-staging_password_change_me}@db:5432/${STAGING_POSTGRES_DB:-itms_staging}
+      SECRET_KEY: ${STAGING_SECRET_KEY:-staging_secret_key_change_me}
+      ALGORITHM: HS256
+      ACCESS_TOKEN_EXPIRE_MINUTES: ${STAGING_ACCESS_TOKEN_EXPIRE_MINUTES:-60}
+      REFRESH_TOKEN_EXPIRE_DAYS: ${STAGING_REFRESH_TOKEN_EXPIRE_DAYS:-7}
+      CORS_ORIGINS: ${STAGING_CORS_ORIGINS:-'["http://localhost", "http://127.0.0.1"]'}
+      ENVIRONMENT: ${STAGING_ENVIRONMENT:-production}
+      DEBUG: ${STAGING_DEBUG:-false}
+      COOKIE_SECURE: ${STAGING_COOKIE_SECURE:-false}
+      HSTS_ENABLED: ${STAGING_HSTS_ENABLED:-false}
+      SECURITY_HEADERS_ENABLED: ${STAGING_SECURITY_HEADERS_ENABLED:-true}
+      CSP_ENABLED: ${STAGING_CSP_ENABLED:-true}
+      RATE_LIMIT_ENABLED: ${STAGING_RATE_LIMIT_ENABLED:-true}
+      RATE_LIMIT_REQUESTS: ${STAGING_RATE_LIMIT_REQUESTS:-100}
+      RATE_LIMIT_WINDOW_SECONDS: ${STAGING_RATE_LIMIT_WINDOW_SECONDS:-60}
+      AUTH_RATE_LIMIT_REQUESTS: ${STAGING_AUTH_RATE_LIMIT_REQUESTS:-10}
+      AUTH_RATE_LIMIT_WINDOW_SECONDS: ${STAGING_AUTH_RATE_LIMIT_WINDOW_SECONDS:-300}
+      SLA_MONITOR_ENABLED: ${STAGING_SLA_MONITOR_ENABLED:-true}
+      SLA_CHECK_INTERVAL_SECONDS: ${STAGING_SLA_CHECK_INTERVAL_SECONDS:-60}
+      EMAIL_PROVIDER: ${STAGING_EMAIL_PROVIDER:-mock}
+      EMAIL_FROM_ADDRESS: ${STAGING_EMAIL_FROM_ADDRESS:-noreply@staging.local}
+      EMAIL_FROM_NAME: ${STAGING_EMAIL_FROM_NAME:-ITMS Staging}
+      AI_PROVIDER: ${STAGING_AI_PROVIDER:-mock}
+      OLLAMA_MODEL: ${STAGING_OLLAMA_MODEL:-llama3.2}
+      UPLOAD_DIR: ${STAGING_UPLOAD_DIR:-/app/uploads}
+      MAX_UPLOAD_SIZE_MB: ${STAGING_MAX_UPLOAD_SIZE_MB:-10}
+    volumes:
+      - itms_staging_uploads:/app/uploads
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - itms_staging_network
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        VITE_API_URL: http://localhost:${STAGING_BACKEND_PORT:-8006}
+    container_name: itms_staging_frontend
+    restart: unless-stopped
+    ports:
+      - "${STAGING_FRONTEND_PORT:-8007}:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - itms_staging_network
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  itms_staging_postgres_data:
+  itms_staging_uploads:
+
+networks:
+  itms_staging_network:
+    driver: bridge
