@@ -6,7 +6,7 @@ from fastapi import HTTPException
 
 from app.models.ticket import Ticket
 from app.models.user import User
-from app.schemas.ticket import TicketUpdate, TicketAssign, TicketResolve, TicketReopen, TicketClose, TicketEscalate, TicketType
+from app.schemas.ticket import TicketUpdateBasic, TicketAssign, TicketResolve, TicketReopen, TicketClose, TicketEscalate, TicketType
 from app.constants.status import TICKET_STATUS, TicketStatus
 
 # Optional AI service import for testing
@@ -168,7 +168,15 @@ def get_available_technicians(db: Session):
     # Subquery to calculate workload per technician
     workload_subquery = (
         _base_ticket_query(db)
-        .filter(Ticket.status.in_(["Open", "Assigned", "In Progress"]))
+        .filter(
+            Ticket.status.in_(
+                [
+                    TicketStatus.OPEN.value,
+                    TicketStatus.ASSIGNED.value,
+                    TicketStatus.IN_PROGRESS.value,
+                ]
+            )
+        )
         .with_entities(
             Ticket.assigned_to,
             func.count(Ticket.id).label("workload")
@@ -202,7 +210,7 @@ def get_available_technicians(db: Session):
 # ==========================================
 # Build Ticket Helper
 # ==========================================
-def build_ticket(ticket_data, ai_result: dict, user_id: int) -> Ticket:
+def build_ticket(ticket_data, ai_result: dict, user_id: int, ai_processed: bool = True) -> Ticket:
     """
     Constructs a Ticket ORM object from input data and AI state outputs.
     User-provided priority takes precedence over AI suggestion.
@@ -219,7 +227,7 @@ def build_ticket(ticket_data, ai_result: dict, user_id: int) -> Ticket:
         priority_reason=ai_result.get("priority_reason"),
         assigned_to=ai_result.get("assigned_to"),
         assignment_reason=ai_result.get("assignment_reason"),
-        ai_processed=True,
+        ai_processed=ai_processed,
         created_by=user_id,
     )
 
@@ -232,6 +240,9 @@ def create_ticket(db: Session, ticket_data, user_id: int):
     technicians = get_available_technicians(db)
 
     # Use AI service if available, otherwise use defaults
+    ai_result = None
+    ai_processed = False
+
     if AIService:
         try:
             ai_result = AIService.analyze_ticket(
@@ -239,6 +250,7 @@ def create_ticket(db: Session, ticket_data, user_id: int):
                 description=ticket_data.description,
                 technicians=technicians,
             )
+            ai_processed = True
         except Exception as e:
             # AI service failed (e.g., Ollama not available), use defaults
             import logging
@@ -267,7 +279,7 @@ def create_ticket(db: Session, ticket_data, user_id: int):
         }
 
     # Instantiate via helper function
-    new_ticket = build_ticket(ticket_data, ai_result, user_id)
+    new_ticket = build_ticket(ticket_data, ai_result, user_id, ai_processed=ai_processed)
 
     db.add(new_ticket)
     db.flush()  # Flush to get the ID assigned
@@ -291,6 +303,61 @@ def create_ticket(db: Session, ticket_data, user_id: int):
 
 
 # ==========================================
+# Pagination & Sorting Constants
+# ==========================================
+
+MAX_PAGE_SIZE = 100
+DEFAULT_PAGE_SIZE = 20
+
+# Whitelist of columns clients may sort by. Prevents user-supplied SQL
+# expressions or arbitrary column names from reaching the ORM.
+VALID_TICKET_SORT_FIELDS = {
+    "created_at",
+    "updated_at",
+    "title",
+    "priority",
+    "status",
+    "ticket_type",
+}
+
+# Valid SLA state filter values.
+VALID_SLA_STATE_FILTERS = {"breached", "at_risk", "no_sla"}
+
+
+def _apply_ticket_sorting(query, sort_by: str, sort_order: str):
+    """Apply validated sorting with deterministic tie-breaking.
+
+    Raises HTTPException(400) if sort_by is not in the whitelist.
+    """
+    if sort_by not in VALID_TICKET_SORT_FIELDS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid sort field '{sort_by}'. Allowed fields: {', '.join(sorted(VALID_TICKET_SORT_FIELDS))}",
+        )
+
+    sort_column = getattr(Ticket, sort_by)
+    # Deterministic tie-breaking: id is the unique primary key, so adding it
+    # as a secondary sort guarantees a stable, repeatable row order.
+    if sort_order == "desc":
+        query = query.order_by(sort_column.desc(), Ticket.id.desc())
+    else:
+        query = query.order_by(sort_column.asc(), Ticket.id.asc())
+
+    return query
+
+
+def _parse_iso_datetime(value: str, param_name: str):
+    """Parse an ISO-8601 datetime string, raising HTTPException(400) on failure."""
+    try:
+        return datetime.fromisoformat(value)
+    except (ValueError, TypeError):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid {param_name} value '{value}'. Expected ISO-8601 datetime (e.g. 2026-01-01T00:00:00).",
+        )
+
+
+# ==========================================
 # Get Tickets Based On User Role (with pagination)
 # ==========================================
 def get_tickets_for_user(
@@ -303,9 +370,20 @@ def get_tickets_for_user(
     priority: str | None = None,
     ticket_type: str | None = None,
     search: str | None = None,
+    assigned_to: int | None = None,
+    created_by: int | None = None,
+    created_from: str | None = None,
+    created_to: str | None = None,
+    sla_state: str | None = None,
     sort_by: str = "created_at",
     sort_order: str = "desc",
 ):
+    # Cap page size to prevent over-fetching.
+    if page_size > MAX_PAGE_SIZE:
+        page_size = MAX_PAGE_SIZE
+    if page < 1:
+        page = 1
+
     query = (
         _base_ticket_query(db)
         .options(
@@ -334,29 +412,53 @@ def get_tickets_for_user(
     else:
         query = query.filter(Ticket.created_by == user_id)
 
-    # Apply filters
+    # Apply filters (all pushed into SQL before pagination/count).
     if status:
         query = query.filter(Ticket.status == status)
     if priority:
         query = query.filter(Ticket.priority == priority)
     if ticket_type:
         query = query.filter(Ticket.ticket_type == ticket_type)
+    if assigned_to is not None:
+        query = query.filter(Ticket.assigned_to == assigned_to)
+    if created_by is not None:
+        query = query.filter(Ticket.created_by == created_by)
+    if created_from is not None:
+        query = query.filter(Ticket.created_at >= _parse_iso_datetime(created_from, "created_from"))
+    if created_to is not None:
+        query = query.filter(Ticket.created_at <= _parse_iso_datetime(created_to, "created_to"))
     if search:
         query = query.filter(
             Ticket.title.ilike(f"%{search}%") | Ticket.description.ilike(f"%{search}%")
         )
+    if sla_state is not None:
+        sla_state = sla_state.lower()
+        if sla_state not in VALID_SLA_STATE_FILTERS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid sla_state '{sla_state}'. Allowed values: {', '.join(sorted(VALID_SLA_STATE_FILTERS))}",
+            )
+        if sla_state == "breached":
+            query = query.filter(
+                (Ticket.sla_response_breached == True)  # noqa: E712
+                | (Ticket.sla_resolution_breached == True)  # noqa: E712
+            )
+        elif sla_state == "at_risk":
+            query = query.filter(
+                Ticket.sla_policy_id.isnot(None)
+                & (Ticket.sla_response_breached == False)  # noqa: E712
+                & (Ticket.sla_resolution_breached == False)  # noqa: E712
+            )
+        elif sla_state == "no_sla":
+            query = query.filter(Ticket.sla_policy_id.is_(None))
 
-    # Get total count before pagination
+    # Get total count before pagination (single count query, filters already applied).
     total = query.count()
 
-    # Apply sorting
-    sort_column = getattr(Ticket, sort_by, Ticket.created_at)
-    if sort_order == "desc":
-        query = query.order_by(sort_column.desc())
-    else:
-        query = query.order_by(sort_column.asc())
+    # Apply sorting with deterministic tie-breaking.
+    query = _apply_ticket_sorting(query, sort_by, sort_order)
 
-    # Apply pagination
+    # Apply pagination.
     offset = (page - 1) * page_size
     tickets = query.offset(offset).limit(page_size).all()
 
@@ -438,6 +540,13 @@ def _serialize_ticket(ticket: Ticket) -> dict:
         # AI Metadata
         "ai_processed": ticket.ai_processed,
 
+        # SLA Fields (Phase 2C)
+        "sla_policy_id": ticket.sla_policy_id,
+        "sla_response_deadline": ticket.sla_response_deadline,
+        "sla_resolution_deadline": ticket.sla_resolution_deadline,
+        "sla_response_breached": ticket.sla_response_breached,
+        "sla_resolution_breached": ticket.sla_resolution_breached,
+
         # Timestamp
         "created_at": ticket.created_at,
         "updated_at": ticket.updated_at,
@@ -492,7 +601,7 @@ def _can_view_ticket(user_id: int, user_role: str, ticket: Ticket) -> bool:
 def update_ticket(
     db: Session,
     ticket_id: int,
-    ticket_data: TicketUpdate,
+    ticket_data: TicketUpdateBasic,
     user_id: int,
     user_role: str,
 ):
@@ -876,10 +985,10 @@ def mark_pending(db: Session, ticket_id: int, reason: str, user_id: int, user_ro
             detail="Pending reason is required"
         )
 
-    validate_transition(ticket.status, "Pending", user_role)
+    validate_transition(ticket.status, TicketStatus.PENDING.value, user_role)
 
     old_status = ticket.status
-    ticket.status = "Pending"
+    ticket.status = TicketStatus.PENDING.value
     ticket.pending_reason = reason.strip()
 
     record_history(
@@ -888,7 +997,7 @@ def mark_pending(db: Session, ticket_id: int, reason: str, user_id: int, user_ro
         actor_id=user_id,
         event_type=HistoryEventType.STATUS_CHANGED,
         old_value=old_status,
-        new_value="Pending",
+        new_value=TicketStatus.PENDING.value,
     )
 
     # Record the pending reason as a separate history event
@@ -1152,10 +1261,17 @@ def get_my_assigned_tickets(
     page_size: int = 20,
     status: str | None = None,
     priority: str | None = None,
+    ticket_type: str | None = None,
     search: str | None = None,
     sort_by: str = "created_at",
     sort_order: str = "desc",
 ):
+    # Cap page size to prevent over-fetching.
+    if page_size > MAX_PAGE_SIZE:
+        page_size = MAX_PAGE_SIZE
+    if page < 1:
+        page = 1
+
     query = (
         _base_ticket_query(db)
         .filter(Ticket.assigned_to == user_id)
@@ -1171,6 +1287,8 @@ def get_my_assigned_tickets(
         query = query.filter(Ticket.status == status)
     if priority:
         query = query.filter(Ticket.priority == priority)
+    if ticket_type:
+        query = query.filter(Ticket.ticket_type == ticket_type)
     if search:
         query = query.filter(
             Ticket.title.ilike(f"%{search}%") | Ticket.description.ilike(f"%{search}%")
@@ -1178,11 +1296,7 @@ def get_my_assigned_tickets(
 
     total = query.count()
 
-    sort_column = getattr(Ticket, sort_by, Ticket.created_at)
-    if sort_order == "desc":
-        query = query.order_by(sort_column.desc())
-    else:
-        query = query.order_by(sort_column.asc())
+    query = _apply_ticket_sorting(query, sort_by, sort_order)
 
     offset = (page - 1) * page_size
     tickets = query.offset(offset).limit(page_size).all()
@@ -1289,7 +1403,7 @@ def get_workflow_actions(db: Session, ticket_id: int, user_id: int, user_role: s
     # Mark pending - Assignee or Admin, ticket in IN_PROGRESS
     if (user_role == "Admin" or ticket.assigned_to == user_id) and ticket.assigned_to:
         if ticket.status == TicketStatus.IN_PROGRESS:
-            if "Pending" in valid_transitions:
+            if TicketStatus.PENDING in valid_transitions:
                 actions["can_mark_pending"] = True
 
     # Resolve - Assignee or Admin, ticket assigned

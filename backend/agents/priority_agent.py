@@ -2,7 +2,8 @@ from langchain_core.messages import HumanMessage
 
 from agents.llm import llm
 from agents.prompts import PRIORITY_PROMPT
-from agents.json_parser import parse_llm_json
+from agents.json_parser import parse_llm_json, AIInvalidJSONError, AIValidationError
+from app.schemas.ai_validation import PriorityOutput
 
 
 def priority_agent(state):
@@ -50,7 +51,17 @@ Detected Subcategory:
         [HumanMessage(content=prompt)]
     )
 
-    result = parse_llm_json(response.content)
+    try:
+        result = parse_llm_json(response.content, PriorityOutput)
+    except (AIInvalidJSONError, AIValidationError) as e:
+        # Log the error but don't expose details
+        import logging
+        logging.getLogger(__name__).warning(f"AI priority analysis validation failed: {e}")
+        # Return defaults
+        result = {
+            "priority": "Medium",
+            "priority_reason": "Default priority assigned (AI validation failed).",
+        }
 
     return {
 
@@ -60,7 +71,7 @@ Detected Subcategory:
         ),
 
         "priority_reason": result.get(
-            "reason",
+            "priority_reason",
             "Default priority assigned."
         ),
 

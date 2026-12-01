@@ -18,6 +18,7 @@ import app.models.ticket
 import app.models.ticket_comment
 import app.models.notification
 import app.models.escalation
+import app.models.outbox
 import app.models.refresh_token
 import app.models.knowledge
 import app.models.knowledge_chunk

@@ -13,6 +13,9 @@ Rules:
 3. If none match, choose overall lowest workload.
 """
 
+from agents.json_parser import parse_llm_json
+from app.schemas.ai_validation import AssignmentOutput
+
 
 def assignment_agent(state):
     """
@@ -82,12 +85,15 @@ def assignment_agent(state):
 
     )
 
-    return {
-
+    result = {
         "assigned_to": best["id"],
-
         "assigned_name": best["name"],
-
         "assignment_reason": reason,
-
     }
+
+    # Validate output (deterministic so should always pass)
+    try:
+        validated = parse_llm_json(str(result).replace("'", '"'), AssignmentOutput)
+        return validated
+    except Exception:
+        return result

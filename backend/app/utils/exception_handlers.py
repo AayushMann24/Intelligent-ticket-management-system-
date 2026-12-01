@@ -11,6 +11,32 @@ from app.utils.exceptions import (
     ValidationError as ITMSValidationError,
     RateLimitExceededError,
 )
+from app.utils.logging_config import get_logger
+
+
+logger = get_logger(__name__)
+
+
+def _get_request_id(request: Request) -> str:
+    """Extract request ID from request state."""
+    return getattr(request.state, "request_id", "unknown")
+
+
+def _get_user_id(request: Request) -> str:
+    """Extract authenticated user ID from request state if available."""
+    user = getattr(request.state, "user", None)
+    if user and isinstance(user, dict):
+        return str(user.get("id", "unknown"))
+    return "anonymous"
+
+
+def _sanitize_request_data(request: Request) -> dict:
+    """Extract safe request data for logging (no sensitive fields)."""
+    return {
+        "method": request.method,
+        "path": request.url.path,
+        "query_params": dict(request.query_params),
+    }
 
 
 def register_exception_handlers(app: FastAPI) -> None:
@@ -121,7 +147,25 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(Exception)
     async def generic_exception_handler(request: Request, exc: Exception):
-        # Log the exception here in production
+        # F-002: Structured exception logging with request context
+        request_id = _get_request_id(request)
+        user_id = _get_user_id(request)
+        safe_request_data = _sanitize_request_data(request)
+
+        # Log with structured fields for JSON formatter
+        logger.exception(
+            "Unhandled exception occurred",
+            extra={
+                "request_id": request_id,
+                "user_id": user_id,
+                "http_method": safe_request_data["method"],
+                "path": safe_request_data["path"],
+                "query_params": safe_request_data["query_params"],
+                "exception_type": type(exc).__name__,
+                "exception_message": str(exc),
+            },
+        )
+
         return JSONResponse(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             content={

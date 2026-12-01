@@ -6,7 +6,7 @@ from app.database.connection import get_db
 from app.schemas.ticket import (
     TicketCreate,
     TicketResponse,
-    TicketUpdate,
+    TicketUpdateBasic,
     TicketAssign,
     TicketStatusUpdate,
     TicketUnassign,
@@ -90,6 +90,11 @@ def get_tickets(
     priority: str | None = Query(None, description="Filter by priority"),
     ticket_type: str | None = Query(None, description="Filter by ticket type"),
     search: str | None = Query(None, description="Search in title/description"),
+    assigned_to: int | None = Query(None, description="Filter by assignee user ID"),
+    created_by: int | None = Query(None, description="Filter by creator user ID"),
+    created_from: str | None = Query(None, description="Filter tickets created on/after (ISO-8601)"),
+    created_to: str | None = Query(None, description="Filter tickets created on/before (ISO-8601)"),
+    sla_state: str | None = Query(None, description="Filter by SLA state: breached, at_risk, no_sla"),
     sort_by: str = Query("created_at", description="Sort field"),
     sort_order: str = Query("desc", pattern="^(asc|desc)$", description="Sort order"),
     db: Session = Depends(get_db),
@@ -106,6 +111,11 @@ def get_tickets(
         priority=priority,
         ticket_type=ticket_type,
         search=search,
+        assigned_to=assigned_to,
+        created_by=created_by,
+        created_from=created_from,
+        created_to=created_to,
+        sla_state=sla_state,
         sort_by=sort_by,
         sort_order=sort_order,
     )
@@ -124,6 +134,7 @@ def get_my_tickets(
     page_size: int = Query(20, ge=1, le=100, description="Items per page"),
     status: str | None = Query(None, description="Filter by status"),
     priority: str | None = Query(None, description="Filter by priority"),
+    ticket_type: str | None = Query(None, description="Filter by ticket type"),
     search: str | None = Query(None, description="Search in title/description"),
     sort_by: str = Query("created_at", description="Sort field"),
     sort_order: str = Query("desc", pattern="^(asc|desc)$", description="Sort order"),
@@ -138,6 +149,7 @@ def get_my_tickets(
         page_size=page_size,
         status=status,
         priority=priority,
+        ticket_type=ticket_type,
         search=search,
         sort_by=sort_by,
         sort_order=sort_order,
@@ -175,7 +187,7 @@ def get_ticket(
 
 
 # ======================================================
-# Update Ticket (Basic Fields)
+# Update Ticket (Basic Fields Only - excludes status, assigned_to)
 # ======================================================
 
 @router.put(
@@ -185,7 +197,7 @@ def get_ticket(
 )
 def update_existing_ticket(
     ticket_id: int,
-    ticket: TicketUpdate,
+    ticket: TicketUpdateBasic,
     db: Session = Depends(get_db),
     user=Depends(require_authenticated_user),
 ):

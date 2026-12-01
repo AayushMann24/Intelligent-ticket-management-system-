@@ -2,21 +2,14 @@ from datetime import datetime
 from enum import Enum
 from pydantic import BaseModel, ConfigDict
 
+from app.constants.status import TicketStatus
+
 
 class TicketPriority(str, Enum):
     LOW = "Low"
     MEDIUM = "Medium"
     HIGH = "High"
     CRITICAL = "Critical"
-
-
-class TicketStatus(str, Enum):
-    OPEN = "Open"
-    ASSIGNED = "Assigned"
-    IN_PROGRESS = "In Progress"
-    PENDING = "Pending"
-    RESOLVED = "Resolved"
-    CLOSED = "Closed"
 
 
 class TicketType(str, Enum):
@@ -39,9 +32,28 @@ class TicketCreate(BaseModel):
     priority: TicketPriority = TicketPriority.MEDIUM
     ticket_type: TicketType = TicketType.INCIDENT
 
+    model_config = ConfigDict(extra="forbid")
+
 
 # -----------------------------
-# Update Ticket (Partial)
+# Update Ticket (Partial) - Basic fields only (excludes workflow fields)
+# -----------------------------
+class TicketUpdateBasic(BaseModel):
+    """Schema for basic ticket updates (title, description, priority, ticket_type).
+
+    Workflow fields (status, assigned_to) are intentionally excluded to prevent
+    bypassing transition validation. Use explicit workflow endpoints instead.
+    """
+    title: str | None = None
+    description: str | None = None
+    priority: TicketPriority | None = None
+    ticket_type: TicketType | None = None
+
+    model_config = ConfigDict(extra="forbid")
+
+
+# -----------------------------
+# Update Ticket (Legacy - kept for backwards compat but rejects workflow fields)
 # -----------------------------
 class TicketUpdate(BaseModel):
     title: str | None = None
@@ -50,6 +62,8 @@ class TicketUpdate(BaseModel):
     status: TicketStatus | None = None
     assigned_to: int | None = None
     ticket_type: TicketType | None = None
+
+    model_config = ConfigDict(extra="forbid")
 
 
 # -----------------------------
