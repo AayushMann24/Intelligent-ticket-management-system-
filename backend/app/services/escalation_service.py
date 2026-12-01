@@ -19,11 +19,13 @@ from app.models.ticket import Ticket
 from app.models.user import User
 from app.models.escalation import EscalationRule, EscalationRecord, EscalationEventType
 from app.models.notification import NotificationType
+from app.models.outbox import OutboxEvent
 from app.models.ticket_comment import TicketHistory, HistoryEventType
 from app.services.notification_service import create_notification
-from app.services.ticket_history_service import record_history
-from app.services.email_provider import send_email, EmailResult
 from app.services.preferences_service import is_email_notifications_enabled
+from app.services.ticket_history_service import record_history
+from app.services.outbox_service import create_outbox_event
+from app.services.email_provider import send_email, EmailResult  # noqa: F401  (EmailResult retained for type compatibility)
 from app.utils.logging_config import get_logger
 
 logger = get_logger(__name__)
@@ -444,13 +446,30 @@ async def process_escalation(
             escalation_record.notification_created = True
             escalation_record.notification_id = notification_id
 
-    # Send email if enabled
-    if rule.email_enabled:
-        email_result = await send_escalation_email(ticket, recipient, event_type, rule, db=db)
-        escalation_record.email_sent = email_result.success
-        if not email_result.success:
-            escalation_record.email_error = email_result.error
-            logger.warning(f"Escalation email failed for ticket {ticket.id}: {email_result.error}")
+    # Send email via outbox (same transaction, no SMTP call inside transaction).
+    # The outbox processor delivers the email asynchronously with retries.
+    # Respect the recipient's email notification preference.
+    email_enabled = rule.email_enabled and recipient.email
+    if email_enabled and db is not None:
+        email_enabled = is_email_notifications_enabled(db, recipient.id)
+
+    if email_enabled:
+        subject, body_text = build_escalation_email(ticket, recipient, event_type, rule)
+        create_outbox_event(
+            db=db,
+            aggregate_type="escalation",
+            aggregate_id=str(ticket.id),
+            event_type="escalation_email",
+            payload={
+                "to": recipient.email,
+                "subject": subject,
+                "body_text": body_text,
+                "from_name": "ITMS SLA Escalation",
+                "escalation_record_id": escalation_record.id,
+            },
+            idempotency_key=f"escalation:{ticket.id}:{event_type.value}:{rule.id}",
+            max_retries=5,
+        )
 
     # Record history
     record_escalation_history(db, ticket, recipient, event_type, rule, system_user)
