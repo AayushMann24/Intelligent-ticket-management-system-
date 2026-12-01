@@ -13,10 +13,11 @@ jobs:
   backend:
     name: Backend Tests
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     services:
       postgres:
-        image: postgres:16-alpine
+        # pgvector-enabled PostgreSQL 16 image for vector extension support
+        image: pgvector/pgvector:pg16
         env:
           POSTGRES_DB: itms_test
           POSTGRES_USER: test_user
@@ -37,6 +38,13 @@ jobs:
       - name: Install backend dependencies
         working-directory: backend
         run: pip install -r requirements.txt
+      - name: Verify pgvector extension availability
+        working-directory: backend
+        env:
+          DATABASE_URL: postgresql://test_user:test_pass@localhost:5433/itms_test
+        run: |
+          psql "$DATABASE_URL" -c "CREATE EXTENSION IF NOT EXISTS vector"
+          psql "$DATABASE_URL" -c "SELECT extname FROM pg_extension WHERE extname = 'vector'"
       - name: Run Alembic migrations
         working-directory: backend
         env:
@@ -58,6 +66,14 @@ jobs:
           DATABASE_URL: postgresql://test_user:test_pass@localhost:5433/itms_test
           SECRET_KEY: test_secret_key_for_ci_only
         run: alembic current --verbose
+      - name: Verify knowledge_chunks vector column and HNSW index
+        working-directory: backend
+        env:
+          DATABASE_URL: postgresql://test_user:test_pass@localhost:5433/itms_test
+          SECRET_KEY: test_secret_key_for_ci_only
+        run: |
+          psql "$DATABASE_URL" -c "SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'knowledge_chunks' AND column_name = 'embedding_vector'"
+          psql "$DATABASE_URL" -c "SELECT indexname FROM pg_indexes WHERE tablename = 'knowledge_chunks' AND indexname = 'ix_knowledge_chunks_embedding_hnsw'"
       - name: Run backend tests
         working-directory: backend
         env:
@@ -120,7 +136,10 @@ jobs:
       - name: Run frontend tests
         working-directory: frontend
         run: npm run test:run
-      - name: Run frontend build
+      - name: TypeScript type check
+        working-directory: frontend
+        run: npx tsc --noEmit
+      - name: Run frontend production build
         working-directory: frontend
         env:
           VITE_API_URL: http://localhost:8000
