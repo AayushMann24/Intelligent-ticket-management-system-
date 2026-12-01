@@ -23,6 +23,7 @@ export default function TicketsPage() {
   const {
     tickets,
     loading,
+    error,
 
     search,
     setSearch,
@@ -32,6 +33,16 @@ export default function TicketsPage() {
 
     priority,
     setPriority,
+
+    ticketType,
+    setTicketType,
+
+    page,
+    setPage,
+    pageSize,
+    setPageSize,
+    total,
+    totalPages,
 
     addTicket,
     editTicket,
@@ -86,6 +97,18 @@ export default function TicketsPage() {
     );
   }
 
+  if (error) {
+    return (
+      <MainLayout>
+        <div className="flex h-96 items-center justify-center">
+          <h2 className="text-xl text-red-400">
+            {error}
+          </h2>
+        </div>
+      </MainLayout>
+    );
+  }
+
   return (
     <MainLayout>
       <h1 className="mb-8 text-3xl font-bold text-white">
@@ -101,6 +124,14 @@ export default function TicketsPage() {
         setStatus={setStatus}
         priority={priority}
         setPriority={setPriority}
+        ticketType={ticketType}
+        setTicketType={setTicketType}
+        page={page}
+        pageSize={pageSize}
+        total={total}
+        totalPages={totalPages}
+        setPage={setPage}
+        setPageSize={setPageSize}
         onCreate={() => {
           setSelectedTicket(null);
           setIsFormOpen(true);
@@ -109,6 +140,12 @@ export default function TicketsPage() {
 
       <TicketTable
         tickets={tickets}
+        page={page}
+        pageSize={pageSize}
+        total={total}
+        totalPages={totalPages}
+        setPage={setPage}
+        setPageSize={setPageSize}
         onView={(ticket) => {
           setSelectedTicket(ticket);
           setIsViewOpen(true);
